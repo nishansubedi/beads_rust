@@ -5265,6 +5265,46 @@ mod tests {
             .collect()
     }
 
+    #[test]
+    fn reimport_preserves_local_comment_ids_after_cross_machine_collision() {
+        let mut storage = SqliteStorage::open_memory().unwrap();
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("issues.jsonl");
+        let owner = with_comment(
+            make_issue_at("bd-aaa", "Owner", fixed_time(100)),
+            1,
+            "local",
+            110,
+        );
+        let mut target = with_comment(
+            make_issue_at("bd-bbb", "Target", fixed_time(200)),
+            1,
+            "remote",
+            210,
+        );
+        let import = |storage: &mut SqliteStorage, issue: &Issue| {
+            write_jsonl(&path, &[&owner, issue]);
+            import_from_jsonl(storage, &path, &ImportConfig::default(), Some("bd")).unwrap();
+        };
+        import(&mut storage, &target);
+        let original = storage.get_comments("bd-bbb").unwrap();
+        assert_eq!(original.len(), 1);
+        assert_ne!(original[0].id, 1);
+        // A new revision forces the import through relation sync even on an unchanged comment.
+        target.updated_at = fixed_time(300);
+        target.title = "Renamed".into();
+        import(&mut storage, &target);
+        assert_eq!(storage.get_comments("bd-bbb").unwrap(), original);
+        target = with_comment(target, 0, "new comment", 310);
+        target.updated_at = fixed_time(400);
+        import(&mut storage, &target);
+        let appended = storage.get_comments("bd-bbb").unwrap();
+        assert_eq!(appended.len(), 2);
+        assert_eq!(appended[0], original[0]);
+        assert_eq!(appended[1].body, "new comment");
+        assert_eq!(storage.get_comments("bd-aaa").unwrap(), owner.comments);
+    }
+
     /// Every row an import writes, in a stable order, for comparing two states.
     fn dump_import_tables(storage: &SqliteStorage) -> String {
         [

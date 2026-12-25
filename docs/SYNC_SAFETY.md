@@ -24,6 +24,10 @@ All file I/O is confined to the `.beads/` directory by default.
 
 ---
 
+### Comment IDs on import
+
+Comment IDs are local to each database. When two machines assign the same ID to different comments, import keeps the existing owner's row and allocates a new ID for the incoming comment. Later imports retain that local ID by matching the issue, author, text and timestamp. Identical posts match one for one, preferring exact IDs. An import can still remove a comment omitted from the incoming issue or replace edited content.
+
 ## What br sync Will NEVER Do
 
 These are explicit design non-goals. `br` will never:
