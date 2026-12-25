@@ -13,7 +13,7 @@ use chrono::{DateTime, NaiveDateTime, TimeZone, Utc};
 use crate::storage::compat::{Connection, Row};
 use crate::storage::compat::CompatError as FrankenError;
 use crate::storage::compat::SqliteValue;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -6365,7 +6365,8 @@ impl SqliteStorage {
         Ok(())
     }
 
-    /// Sync comments for an issue (remove existing, add new).
+    /// Reconcile comments inside the import transaction. IDs are local to each
+    /// database: an imported ID can already belong to a different issue.
     ///
     /// # Errors
     ///
@@ -6375,22 +6376,46 @@ impl SqliteStorage {
         issue_id: &str,
         comments: &[crate::model::Comment],
     ) -> Result<()> {
-        // Remove existing comments
-        self.conn.execute_with_params(
-            "DELETE FROM comments WHERE issue_id = ?",
-            &[SqliteValue::from(issue_id)],
-        )?;
-
-        if comments.is_empty() {
-            return Ok(());
+        fn identity(c: &Comment) -> (&str, &str, DateTime<Utc>) {
+            (&c.author, &c.body, c.created_at)
         }
 
-        for comment in comments {
+        // Reserve exact matches first. Then consume remaining equal comments
+        // one-for-one, so even duplicate posts keep their multiplicity. Do not
+        // rewrite retained rows: their local IDs are keys in downstream stores.
+        let existing = self.get_comments(issue_id)?;
+        let mut available = HashMap::with_capacity(existing.len());
+        for c in &existing {
+            available
+                .entry(identity(c))
+                .or_insert_with(BTreeSet::new)
+                .insert(c.id);
+        }
+        let mut missing = Vec::new();
+        for c in comments {
+            if !available
+                .get_mut(&identity(c))
+                .is_some_and(|ids| ids.remove(&c.id))
+            {
+                missing.push(c);
+            }
+        }
+        missing.retain(|c| {
+            available
+                .get_mut(&identity(c))
+                .and_then(BTreeSet::pop_first)
+                .is_none()
+        });
+        for id in available.into_values().flatten() {
+            self.conn.execute_with_params(
+                "DELETE FROM comments WHERE issue_id = ? AND id = ?",
+                &[SqliteValue::from(issue_id), SqliteValue::from(id)],
+            )?;
+        }
+
+        for comment in missing {
             let created_at = comment.created_at.to_rfc3339();
-            // This issue's own rows were deleted above, so any row still holding
-            // this id belongs to another issue or was auto-assigned earlier in
-            // this loop (a reassigned comment can land on a later comment's id).
-            // Either way the id is taken: fall back to a fresh one.
+            // Another issue, a retained comment, or a prior insert can hold the ID.
             let id_taken = comment.id > 0
                 && !self
                     .conn
@@ -7760,6 +7785,91 @@ mod tests {
 
         let comments_b = storage.get_comments("bd-c-reassign-b").unwrap();
         assert_eq!(comments_b, vec![existing_comment]);
+    }
+
+    #[test]
+    fn test_sync_comments_for_import_preserves_duplicate_posts_and_applies_edits() {
+        let mut storage = SqliteStorage::open_memory().unwrap();
+        let at = Utc.with_ymd_and_hms(2025, 7, 4, 0, 0, 0).unwrap();
+        let id = "bd-dup";
+        let issue = make_issue(id, "Comments", Status::Open, 2, None, at, None);
+        storage.create_issue(&issue, "tester").unwrap();
+        let post = |key, text: &str| crate::model::Comment {
+            id: key,
+            issue_id: id.into(),
+            author: "alice".into(),
+            body: text.into(),
+            created_at: at,
+        };
+        let sync =
+            |rows: &[crate::model::Comment]| storage.sync_comments_for_import(id, rows).unwrap();
+        sync(&[post(10, "same"), post(11, "same"), post(12, "old")]);
+        let change = [post(0, "same"), post(10, "same"), post(12, "edited")];
+        sync(&change);
+        let first = storage.get_comments(id).unwrap();
+        assert_eq!(first.len(), 3);
+        assert!(first.contains(&post(10, "same")));
+        assert!(first.contains(&post(11, "same")));
+        assert!(first.contains(&post(12, "edited")));
+        sync(&change);
+        assert_eq!(storage.get_comments(id).unwrap(), first);
+        sync(&[post(11, "same")]);
+        assert_eq!(storage.get_comments(id).unwrap(), [post(11, "same")]);
+        sync(&[]);
+        assert_eq!(
+            storage.get_comments(id).unwrap(),
+            Vec::<crate::model::Comment>::new()
+        );
+    }
+
+    #[test]
+    #[ignore = "large synthetic comment replay"]
+    fn test_sync_comments_for_import_large_replay() {
+        let mut storage = SqliteStorage::open_memory().unwrap();
+        let at = Utc.with_ymd_and_hms(2025, 7, 4, 0, 0, 0).unwrap();
+        let make_rows = |owner: &str, n: i64| {
+            (1..=n)
+                .map(|id| crate::model::Comment {
+                    id,
+                    issue_id: owner.into(),
+                    author: "tester".into(),
+                    body: format!("{owner} comment {id}"),
+                    created_at: at + chrono::Duration::seconds(id),
+                })
+                .collect::<Vec<_>>()
+        };
+        for owner in ["bd-aaa", "bd-bbb"] {
+            let issue = make_issue(owner, owner, Status::Open, 2, None, at, None);
+            storage.create_issue(&issue, "tester").unwrap();
+        }
+        let other = make_rows("bd-aaa", 8_028);
+        let incoming = make_rows("bd-bbb", 38_415);
+        storage.sync_comments_for_import("bd-aaa", &other).unwrap();
+        // Reserve non-conflicting IDs before introducing the collisions.
+        storage
+            .sync_comments_for_import("bd-bbb", &incoming[8_028..])
+            .unwrap();
+        storage
+            .sync_comments_for_import("bd-bbb", &incoming)
+            .unwrap();
+        let before = storage.get_comments("bd-bbb").unwrap();
+        assert_eq!(before.len(), incoming.len());
+        assert_eq!(
+            before
+                .iter()
+                .zip(&incoming)
+                .filter(|(a, b)| a.id != b.id)
+                .count(),
+            8_028
+        );
+        let changes = || storage.execute_raw_query("SELECT total_changes()").unwrap();
+        let writes = changes();
+        storage
+            .sync_comments_for_import("bd-bbb", &incoming)
+            .unwrap();
+        assert_eq!(changes(), writes);
+        assert_eq!(storage.get_comments("bd-bbb").unwrap(), before);
+        assert_eq!(storage.get_comments("bd-aaa").unwrap(), other);
     }
 
     #[test]
